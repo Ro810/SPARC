@@ -1,15 +1,10 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-.codex-build/
 .idea/
-*.inspect.ndjson
 dataset/
 checkpoints/
 test_results/
 results/
 result.txt
-results_dacd/logs/
-results_dacd/full/logs/
-results_apcm/logs/
-results_screen/*/logs/
+figures/

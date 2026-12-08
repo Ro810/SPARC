@@ -1,8 +1,7 @@
 from data_provider.data_factory import data_provider
 from exp.exp_basic import Exp_Basic
-from models import Informer, Autoformer, Transformer, DLinear, Linear, NLinear, PatchTST, SegRNN, CycleNet, \
-    iTransformer, TimeXer, GTR, GTRDLinear, GTRPatchTST, GTRiTransformer, GTRDACD, GTRAPCM
-from utils.tools import EarlyStopping, ModelEMA, adjust_learning_rate, visual, test_params_flop
+from models import DLinear, iTransformer, GTR, GTRDLinear, GTRiTransformer, SPARC
+from utils.tools import EarlyStopping, adjust_learning_rate, visual, test_params_flop
 from utils.metrics import metric
 from utils.losses import ForecastLoss
 
@@ -28,23 +27,12 @@ class Exp_Main(Exp_Basic):
 
     def _build_model(self):
         model_dict = {
-            'Autoformer': Autoformer,
-            'Transformer': Transformer,
-            'Informer': Informer,
             'DLinear': DLinear,
-            'NLinear': NLinear,
-            'Linear': Linear,
-            'PatchTST': PatchTST,
-            'SegRNN': SegRNN,
-            'CycleNet': CycleNet,
             'iTransformer': iTransformer,
-            'TimeXer': TimeXer,
             'GTR': GTR,
             'GTRDLinear': GTRDLinear,
-            'GTRPatchTST': GTRPatchTST,
             'GTRiTransformer': GTRiTransformer,
-            'GTRDACD': GTRDACD,
-            'GTRAPCM': GTRAPCM
+            'SPARC': SPARC,
         }
         model = model_dict[self.args.model].Model(self.args).float()
 
@@ -59,13 +47,14 @@ class Exp_Main(Exp_Basic):
     def _select_optimizer(self):
         if not self._staged_training():
             return optim.Adam(self.model.parameters(), lr=self.args.learning_rate)
-        # Staged fine-tuning: the APCM branch follows the schedule, the
-        # warm-started base runs at 'lr_scale' times it (0 while frozen).
+        # Residual training (Stage 2): the SPARC parameters follow the schedule;
+        # the warm-started base has learning rate 0 for the first
+        # --freeze_base_epochs epochs and then follows the same schedule.
         branch, base = [], []
         for name, param in self.model.named_parameters():
             (branch if self._is_branch_param(name) else base).append(param)
         if not branch:
-            raise ValueError('staged training needs a model with an APCM branch')
+            raise ValueError('staged training needs a model with a SPARC module')
         if self.args.lradj == 'TST':
             raise ValueError('staged training does not support --lradj TST (OneCycleLR)')
         return optim.Adam([
@@ -74,18 +63,17 @@ class Exp_Main(Exp_Basic):
         ], lr=self.args.learning_rate)
 
     def _staged_training(self):
-        return (getattr(self.args, 'freeze_base_epochs', 0) > 0
-                or getattr(self.args, 'base_lr_scale', 1.0) != 1.0)
+        return getattr(self.args, 'freeze_base_epochs', 0) > 0
 
     @staticmethod
     def _is_branch_param(name):
-        return name.startswith('APCM.') or name.startswith('module.APCM.')
+        return name.startswith('SPARC.') or name.startswith('module.SPARC.')
 
     def _set_base_lr(self, optimizer, epoch):
-        """Freeze the base for the first epochs, then scale its learning rate."""
+        """Freeze the base for the first epochs, then train it at the same rate."""
         if not self._staged_training():
             return
-        scale = 0.0 if epoch < self.args.freeze_base_epochs else self.args.base_lr_scale
+        scale = 0.0 if epoch < self.args.freeze_base_epochs else 1.0
         branch_lr = optimizer.param_groups[0]['lr']
         for group in optimizer.param_groups:
             if group.get('is_base'):
@@ -99,7 +87,7 @@ class Exp_Main(Exp_Basic):
         """Load a trained baseline checkpoint into the shared parameters.
 
         Every checkpoint key must exist in the model, and every model key the
-        checkpoint lacks must belong to the APCM branch, so the warm-started
+        checkpoint lacks must belong to the SPARC module, so the warm-started
         model reproduces the baseline exactly while the zero-initialized branch
         is still off.
         """
@@ -137,7 +125,7 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                        if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                             outputs = self.model(batch_x, batch_cycle)
                         elif any(substr in self.args.model for substr in
                                  {'Linear', 'MLP', 'SegRNN', 'TST'}):
@@ -148,7 +136,7 @@ class Exp_Main(Exp_Basic):
                             else:
                                 outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
                 else:
-                    if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                    if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                         outputs = self.model(batch_x, batch_cycle)
                     elif any(substr in self.args.model for substr in {'Linear', 'MLP', 'SegRNN', 'TST'}):
                         outputs = self.model(batch_x)
@@ -205,9 +193,6 @@ class Exp_Main(Exp_Basic):
                                             epochs=self.args.train_epochs,
                                             max_lr=self.args.learning_rate)
 
-        ema_decay = getattr(self.args, 'ema_decay', 0.0)
-        ema = ModelEMA(self.model, ema_decay) if ema_decay > 0 else None
-
         if getattr(self.args, 'init_from', ''):
             self._warm_start()
             # The warm-started model is the first checkpoint candidate, so the
@@ -242,7 +227,7 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                        if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                             outputs = self.model(batch_x, batch_cycle)
                         elif any(substr in self.args.model for substr in
                                  {'Linear', 'MLP', 'SegRNN', 'TST'}):
@@ -259,7 +244,7 @@ class Exp_Main(Exp_Basic):
                         loss = criterion(outputs, batch_y)
                         train_loss.append(loss.item())
                 else:
-                    if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                    if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                         outputs = self.model(batch_x, batch_cycle)
                     elif any(substr in self.args.model for substr in {'Linear', 'MLP', 'SegRNN', 'TST'}):
                         outputs = self.model(batch_x)
@@ -291,8 +276,6 @@ class Exp_Main(Exp_Basic):
                 else:
                     loss.backward()
                     model_optim.step()
-                if ema is not None:
-                    ema.update(self.model)
 
                 # current_memory = torch.cuda.max_memory_allocated() / 1024 ** 2
                 # max_memory = max(max_memory, current_memory)
@@ -303,10 +286,6 @@ class Exp_Main(Exp_Basic):
 
             print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
             train_loss = np.average(train_loss)
-            # With EMA, validation and the saved checkpoint use the averaged
-            # weights; the live weights are swapped back before training resumes.
-            if ema is not None:
-                ema.swap(self.model)
             vali_metrics = self.vali(vali_data, vali_loader, criterion)
 
             print("Epoch: {0}, Steps: {1} | Train Loss: {2:.7f} Vali Loss: {3:.7f} "
@@ -315,10 +294,8 @@ class Exp_Main(Exp_Basic):
                       vali_metrics['mse'], vali_metrics['mae']))
             # The final benchmark is ranked by MSE, so checkpoint selection and
             # early stopping must use validation MSE rather than the composite
-            # FD5L1 training objective.  The test set is not evaluated per epoch.
+            # FD-L1 training objective.  The test set is not evaluated per epoch.
             early_stopping(vali_metrics['mse'], self.model, path)
-            if ema is not None:
-                ema.swap(self.model)
             if early_stopping.early_stop:
                 print("Early stopping")
                 break
@@ -372,7 +349,7 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                        if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                             outputs = self.model(batch_x, batch_cycle)
                         elif any(substr in self.args.model for substr in
                                  {'Linear', 'MLP', 'SegRNN', 'TST'}):
@@ -383,7 +360,7 @@ class Exp_Main(Exp_Basic):
                             else:
                                 outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
                 else:
-                    if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                    if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                         outputs = self.model(batch_x, batch_cycle)
                     elif any(substr in self.args.model for substr in {'Linear', 'MLP', 'SegRNN', 'TST'}):
                         outputs = self.model(batch_x)
@@ -482,7 +459,7 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                        if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                             outputs = self.model(batch_x, batch_cycle)
                         elif any(substr in self.args.model for substr in
                                  {'Linear', 'MLP', 'SegRNN', 'TST'}):
@@ -493,7 +470,7 @@ class Exp_Main(Exp_Basic):
                             else:
                                 outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
                 else:
-                    if any(substr in self.args.model for substr in {'CycleNet', 'GTR'}):
+                    if any(substr in self.args.model for substr in {'GTR', 'SPARC'}):
                         outputs = self.model(batch_x, batch_cycle)
                     elif any(substr in self.args.model for substr in {'Linear', 'MLP', 'SegRNN', 'TST'}):
                         outputs = self.model(batch_x)
